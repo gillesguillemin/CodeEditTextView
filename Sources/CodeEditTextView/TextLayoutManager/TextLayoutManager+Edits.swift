@@ -47,6 +47,7 @@ extension TextLayoutManager: NSTextStorageDelegate {
         insertNewLines(for: editedRange)
 
         attachments.textUpdated(atOffset: editedRange.location, delta: delta)
+        phantomLineStorage.textUpdated(editRange: insertedStringRange, delta: delta)
 
         invalidateLayoutForRange(insertedStringRange)
     }
