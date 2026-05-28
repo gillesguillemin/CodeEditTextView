@@ -66,6 +66,13 @@ public class TextLayoutManager: NSObject {
 
     public let attachments: TextAttachmentManager = TextAttachmentManager()
 
+    /// Parallel storage for phantom lines — rendered content that
+    /// sits *outside* the document buffer. See
+    /// `TextLayoutManager+PhantomLines.swift` for the rationale and
+    /// invariants. Empty by default; populated only when a consumer
+    /// (e.g. Termos's diff viewer) inserts phantom lines.
+    public let phantomLineStorage: PhantomLineStorage = PhantomLineStorage()
+
     public weak var invisibleCharacterDelegate: InvisibleCharactersDelegate? {
         didSet {
             lineFragmentRenderer.invisibleCharacterDelegate = invisibleCharacterDelegate
