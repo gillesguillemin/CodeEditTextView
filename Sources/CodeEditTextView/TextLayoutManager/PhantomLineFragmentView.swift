@@ -57,9 +57,13 @@ open class PhantomLineFragmentView: NSView {
         var bgRange = NSRange(location: 0, length: 0)
         if let background = nsAttributed.attribute(
             .backgroundColor, at: 0, effectiveRange: &bgRange
-        ) as? NSColor {
+        ) as? NSColor,
+           // `.cgColor` throws "-colorSpaceName not valid" for catalog/dynamic
+           // NSColors (e.g. systemRed, quaternaryLabelColor) in a raw
+           // CGContext — resolve to a concrete colorspace first.
+           let resolved = background.usingColorSpace(.sRGB) {
             context.saveGState()
-            context.setFillColor(background.cgColor)
+            context.setFillColor(resolved.cgColor)
             context.fill(bounds)
             context.restoreGState()
         }
