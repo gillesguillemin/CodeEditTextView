@@ -50,6 +50,20 @@ open class PhantomLineFragmentView: NSView {
         let nsAttributed = NSAttributedString(attributedContent)
         guard nsAttributed.length > 0 else { return }
 
+        // Fill the whole row with a background color if the content's first
+        // run specifies one. Core Text's `CTLineDraw` does not paint
+        // `.backgroundColor`, so the diff viewer relies on this to tint
+        // deleted-line phantoms. Drawn before the glyphs so text sits on top.
+        var bgRange = NSRange(location: 0, length: 0)
+        if let background = nsAttributed.attribute(
+            .backgroundColor, at: 0, effectiveRange: &bgRange
+        ) as? NSColor {
+            context.saveGState()
+            context.setFillColor(background.cgColor)
+            context.fill(bounds)
+            context.restoreGState()
+        }
+
         let typesetter = CTTypesetterCreateWithAttributedString(nsAttributed)
         let line = CTTypesetterCreateLine(typesetter, CFRangeMake(0, nsAttributed.length))
 

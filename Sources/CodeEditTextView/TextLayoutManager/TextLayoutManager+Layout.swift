@@ -79,6 +79,7 @@ extension TextLayoutManager {
         let maxY = max(visibleRect.maxY + verticalLayoutPadding, 0)
         let originalHeight = lineStorage.height
         var usedFragmentIDs = Set<LineFragment.ID>()
+        var usedPhantomIDs = Set<UUID>()
         let forceLayout: Bool = needsLayout
         var didLayoutChange = false
         var newVisibleLines: Set<TextLine.ID> = []
@@ -94,7 +95,15 @@ extension TextLayoutManager {
             // Three ways to determine if a line needs to be re-calculated.
             let linePositionNeedsLayout = linePosition.data.needsLayout(maxWidth: maxLineLayoutWidth)
             let wasNotVisible = !visibleLineIds.contains(linePosition.data.id)
-            let lineNotEntirelyLaidOut = linePosition.height != linePosition.data.lineFragments.height
+            // Phantom lines anchored at this line's start add height that is
+            // legitimately recorded in `linePosition.height`. Fold it into the
+            // "entirely laid out" check so phantom-bearing lines don't force a
+            // full relayout (and cascade `didLayoutChange`) on every pass.
+            let phantomHeight = phantomLineStorage.resolvedTotalHeight(
+                at: linePosition.range.location,
+                fallbackHeight: estimateLineHeight()
+            )
+            let lineNotEntirelyLaidOut = linePosition.height != linePosition.data.lineFragments.height + phantomHeight
 
             defer { newVisibleLines.insert(linePosition.data.id) }
 
@@ -102,6 +111,7 @@ extension TextLayoutManager {
                 let (yAdjustment, wasLineHeightChanged) = layoutLine(
                     linePosition,
                     usedFragmentIDs: &usedFragmentIDs,
+                    usedPhantomIDs: &usedPhantomIDs,
                     textStorage: textStorage,
                     yRange: minY..<maxY,
                     maxFoundLineWidth: &maxFoundLineWidth
@@ -123,9 +133,11 @@ extension TextLayoutManager {
             if forceLayout || linePositionNeedsLayout || wasNotVisible || lineNotEntirelyLaidOut {
                 fullLineLayout()
             } else {
-                if didLayoutChange || yContentAdjustment > 0 {
-                    // Layout happened and this line needs to be moved but not necessarily re-added
-                    let needsFullLayout = updateLineViewPositions(linePosition)
+                if didLayoutChange || yContentAdjustment != 0 {
+                    // Layout happened and this line needs to be moved but not necessarily re-added.
+                    // `!= 0` (not `> 0`) so a NEGATIVE adjustment — e.g. a line above the viewport
+                    // shrinking when a phantom is removed — also repositions the fast-path lines below.
+                    let needsFullLayout = updateLineViewPositions(linePosition, usedPhantomIDs: &usedPhantomIDs)
                     if needsFullLayout {
                         fullLineLayout()
                         continue
@@ -134,11 +146,15 @@ extension TextLayoutManager {
 
                 // Make sure the used fragment views aren't dequeued.
                 usedFragmentIDs.formUnion(linePosition.data.lineFragments.map(\.data.id))
+                // Same for any phantom views anchored at this line.
+                usedPhantomIDs.formUnion(phantomLineStorage.phantomLines(at: linePosition.range.location).map(\.id))
             }
         }
 
         // Enqueue any lines not used in this layout pass.
         viewReuseQueue.enqueueViews(notInSet: usedFragmentIDs)
+        // Enqueue any phantom views not used in this layout pass.
+        phantomViewReuseQueue.enqueueViews(notInSet: usedPhantomIDs)
 
         // Update the visible lines with the new set.
         visibleLineIds = newVisibleLines
@@ -175,6 +191,7 @@ extension TextLayoutManager {
     private func layoutLine(
         _ linePosition: TextLineStorage<TextLine>.TextLinePosition,
         usedFragmentIDs: inout Set<LineFragment.ID>,
+        usedPhantomIDs: inout Set<UUID>,
         textStorage: NSTextStorage,
         yRange: Range<CGFloat>,
         maxFoundLineWidth: inout CGFloat
@@ -183,7 +200,8 @@ extension TextLayoutManager {
             linePosition,
             textStorage: textStorage,
             layoutData: LineLayoutData(minY: yRange.lowerBound, maxY: yRange.upperBound, maxWidth: maxLineLayoutWidth),
-            laidOutFragmentIDs: &usedFragmentIDs
+            laidOutFragmentIDs: &usedFragmentIDs,
+            usedPhantomIDs: &usedPhantomIDs
         )
         let wasLineHeightChanged = lineSize.height != linePosition.height
         var yContentAdjustment: CGFloat = 0.0
@@ -219,7 +237,8 @@ extension TextLayoutManager {
         _ position: TextLineStorage<TextLine>.TextLinePosition,
         textStorage: NSTextStorage,
         layoutData: LineLayoutData,
-        laidOutFragmentIDs: inout Set<LineFragment.ID>
+        laidOutFragmentIDs: inout Set<LineFragment.ID>,
+        usedPhantomIDs: inout Set<UUID>
     ) -> CGSize {
         let lineDisplayData = TextLine.DisplayData(
             maxWidth: layoutData.maxWidth,
@@ -248,19 +267,23 @@ extension TextLayoutManager {
             )
         }
 
+        // Phantom lines anchored at this line's start render in the band
+        // above the real content. Their total height is baked into this
+        // line's height (returned below) so the whole sum-tree — scrollbar,
+        // content height, every line below — shifts down for free.
+        let leadingPhantomHeight = layoutPhantomViews(
+            anchorOffset: position.range.location,
+            topY: position.yPos,
+            usedPhantomIDs: &usedPhantomIDs
+        )
+
         if position.range.isEmpty {
-            return CGSize(width: 0, height: estimateLineHeight())
+            return CGSize(width: 0, height: estimateLineHeight() + leadingPhantomHeight)
         }
 
-        var height: CGFloat = 0
+        var height: CGFloat = leadingPhantomHeight
         var width: CGFloat = 0
-        let relativeMinY = max(layoutData.minY - position.yPos, 0)
-        let relativeMaxY = max(layoutData.maxY - position.yPos, relativeMinY)
 
-//        for lineFragmentPosition in line.lineFragments.linesStartingAt(
-//            relativeMinY,
-//            until: relativeMaxY
-//        ) {
         for lineFragmentPosition in line.lineFragments {
             let lineFragment = lineFragmentPosition.data
             lineFragment.documentRange = lineFragmentPosition.range.translate(location: position.range.location)
@@ -268,7 +291,7 @@ extension TextLayoutManager {
             layoutFragmentView(
                 inLine: position,
                 for: lineFragmentPosition,
-                at: position.yPos + lineFragmentPosition.yPos
+                at: position.yPos + leadingPhantomHeight + lineFragmentPosition.yPos
             )
 
             width = max(width, lineFragment.width)
@@ -276,7 +299,55 @@ extension TextLayoutManager {
             laidOutFragmentIDs.insert(lineFragment.id)
         }
 
+        // Trailing phantoms anchored at the document end have no following
+        // real line to attach to, so they render below the final line's
+        // fragments. Only the genuinely last line owns them — AND only when
+        // it doesn't start exactly at `textStorage.length`. A newline-
+        // terminated document has a trailing empty line whose
+        // `range.location == textStorage.length`; that empty line already
+        // renders the EOF phantoms via its *leading* query, so rendering them
+        // here too would double-count. Gating on `index == count - 1` also
+        // excludes the penultimate line (whose `range.max == length` when the
+        // last line is empty).
+        if position.index == lineStorage.count - 1, position.range.location != textStorage.length {
+            let trailingPhantomHeight = layoutPhantomViews(
+                anchorOffset: textStorage.length,
+                topY: position.yPos + height,
+                usedPhantomIDs: &usedPhantomIDs
+            )
+            height += trailingPhantomHeight
+        }
+
         return CGSize(width: width, height: height)
+    }
+
+    /// Lays out phantom-line views anchored at `anchorOffset`, stacked
+    /// downward starting at `topY`. Each phantom gets a reused/created
+    /// `PhantomLineFragmentView` added to the layout view within the
+    /// current layout transaction. Returns the total height consumed.
+    private func layoutPhantomViews(
+        anchorOffset: Int,
+        topY: CGFloat,
+        usedPhantomIDs: inout Set<UUID>
+    ) -> CGFloat {
+        let phantoms = phantomLineStorage.phantomLines(at: anchorOffset)
+        guard !phantoms.isEmpty else { return 0 }
+
+        let availableWidth = max(0, (layoutView?.frame.width ?? 0) - edgeInsets.horizontal)
+        var y = topY
+        for phantom in phantoms {
+            let phantomHeight = phantom.preferredHeight ?? estimateLineHeight()
+            let view = phantomViewReuseQueue.getOrCreateView(forKey: phantom.id) {
+                PhantomLineFragmentView()
+            }
+            view.translatesAutoresizingMaskIntoConstraints = true // Match line-fragment-view optimization.
+            view.setPhantom(phantom)
+            view.frame = CGRect(x: edgeInsets.left, y: y, width: availableWidth, height: phantomHeight)
+            layoutView?.addSubview(view, positioned: .below, relativeTo: nil)
+            usedPhantomIDs.insert(phantom.id)
+            y += phantomHeight
+        }
+        return y - topY
     }
 
     // MARK: - Layout Fragment
@@ -301,8 +372,24 @@ extension TextLayoutManager {
         view.needsDisplay = true
     }
 
-    private func updateLineViewPositions(_ position: TextLineStorage<TextLine>.TextLinePosition) -> Bool {
+    private func updateLineViewPositions(
+        _ position: TextLineStorage<TextLine>.TextLinePosition,
+        usedPhantomIDs: inout Set<UUID>
+    ) -> Bool {
         let line = position.data
+        // Reposition leading phantom views and accumulate their total height,
+        // so the real fragments below shift by the same amount a full layout
+        // would apply. A missing phantom view forces a full relayout.
+        var leadingPhantomHeight: CGFloat = 0
+        for phantom in phantomLineStorage.phantomLines(at: position.range.location) {
+            guard let view = phantomViewReuseQueue.getView(forKey: phantom.id) else {
+                return true
+            }
+            let phantomHeight = phantom.preferredHeight ?? estimateLineHeight()
+            view.frame.origin = CGPoint(x: edgeInsets.left, y: position.yPos + leadingPhantomHeight)
+            usedPhantomIDs.insert(phantom.id)
+            leadingPhantomHeight += phantomHeight
+        }
         for lineFragmentPosition in line.lineFragments {
             guard let view = viewReuseQueue.getView(forKey: lineFragmentPosition.data.id) else {
                 return true
@@ -310,7 +397,27 @@ extension TextLayoutManager {
             lineFragmentPosition.data.documentRange = lineFragmentPosition.range.translate(
                 location: position.range.location
             )
-            view.frame.origin = CGPoint(x: edgeInsets.left, y: position.yPos + lineFragmentPosition.yPos)
+            view.frame.origin = CGPoint(
+                x: edgeInsets.left,
+                y: position.yPos + leadingPhantomHeight + lineFragmentPosition.yPos
+            )
+        }
+        // Reposition trailing (document-end) phantoms owned by the genuinely
+        // last line — mirroring the same gate as `layoutLineViews` so the two
+        // paths agree on who owns the EOF phantoms (avoids double-position).
+        if let textStorage,
+           position.index == lineStorage.count - 1,
+           position.range.location != textStorage.length {
+            var trailingY = position.yPos + leadingPhantomHeight + line.lineFragments.height
+            for phantom in phantomLineStorage.phantomLines(at: textStorage.length) {
+                guard let view = phantomViewReuseQueue.getView(forKey: phantom.id) else {
+                    return true
+                }
+                let phantomHeight = phantom.preferredHeight ?? estimateLineHeight()
+                view.frame.origin = CGPoint(x: edgeInsets.left, y: trailingY)
+                usedPhantomIDs.insert(phantom.id)
+                trailingY += phantomHeight
+            }
         }
         return false
     }

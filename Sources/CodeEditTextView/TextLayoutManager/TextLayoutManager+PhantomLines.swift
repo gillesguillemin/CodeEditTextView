@@ -115,6 +115,17 @@ public final class PhantomLineStorage {
         return lines.reduce(0) { $0 + ($1.preferredHeight ?? 0) }
     }
 
+    /// Total phantom-line height at `offset`, resolving any line with a
+    /// `nil` `preferredHeight` to `fallbackHeight`. This is the height
+    /// the layout pass actually consumes (it resolves `nil` heights to
+    /// the estimated line height), so it must be used by the layout
+    /// equality checks too — otherwise phantom-bearing lines thrash
+    /// full-relayout every pass.
+    public func resolvedTotalHeight(at offset: Int, fallbackHeight: CGFloat) -> CGFloat {
+        guard let lines = byAnchor[offset] else { return 0 }
+        return lines.reduce(0) { $0 + ($1.preferredHeight ?? fallbackHeight) }
+    }
+
     /// Inserts a phantom line at its anchor offset.
     /// - Returns: the line's id, useful for later removal.
     @discardableResult

@@ -86,6 +86,9 @@ public class TextLayoutManager: NSObject {
     public var lineStorage: TextLineStorage<TextLine> = TextLineStorage()
     var markedTextManager: MarkedTextManager = MarkedTextManager()
     let viewReuseQueue: ViewReuseQueue<LineFragmentView, LineFragment.ID> = ViewReuseQueue()
+    /// Reuse queue for phantom-line views, keyed by `PhantomLine.id`.
+    /// Parallel to `viewReuseQueue` (which handles real line fragments).
+    let phantomViewReuseQueue: ViewReuseQueue<PhantomLineFragmentView, UUID> = ViewReuseQueue()
     let lineFragmentRenderer: LineFragmentRenderer
 
     package var visibleLineIds: Set<TextLine.ID> = []
@@ -191,6 +194,8 @@ public class TextLayoutManager: NSObject {
         visibleLineIds.removeAll()
         viewReuseQueue.queuedViews.removeAll()
         viewReuseQueue.usedViews.removeAll()
+        phantomViewReuseQueue.queuedViews.removeAll()
+        phantomViewReuseQueue.usedViews.removeAll()
         maxLineWidth = 0
         markedTextManager.removeAll()
         lineFragmentRenderer.textStorage = textStorage
